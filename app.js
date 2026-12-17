@@ -6,17 +6,21 @@ const DEFAULT_COLOR='#c5ef85';
 const TONES={chime:'Klangschale',digital:'Digital',bell:'Glocke',silent:'Lautlos'};
 const COLORS=['#c5ef85','#81d9ff','#c4a4ff','#ffad89','#ff8daf'];
 const MAX_DURATION=Core.duration({days:9999,hours:23,minutes:59,seconds:59});
-let storageError=false, toastTimeout, currentEdit=null, currentDelete=null, activeViewId=null;
+let storageError=false, toastTimeout, currentEdit=null, currentDelete=null;
 let wakeLock=null, wakePending=false, wakeFailure=false, installPrompt=null, audioContext=null, alarmNodes=[], alarmTimer=null;
 let state=load();
 function normalize(input){
   if(!input||!Array.isArray(input.timers))return {timers:[],active:null};
   const timers=input.timers.filter(t=>t&&typeof t.id==='string'&&typeof t.label==='string'&&Number.isInteger(t.duration)&&t.duration>=1000&&t.duration<=MAX_DURATION)
-    .map(t=>({...t,color:/^#[0-9a-f]{6}$/i.test(t.color)?t.color:DEFAULT_COLOR,tone:Object.hasOwn(TONES,t.tone)?t.tone:'chime'}));
+    .map(t=>({...t,color:/^#[0-9a-f]{6}$/i.test(t.color)?t.color:DEFAULT_COLOR,tone:Object.hasOwn(TONES,t.tone)?t.tone:'chime',elapsed:Number.isFinite(t.elapsed)?Math.max(0,t.elapsed):0}));
   let active=input.active;
   const timer=active&&timers.find(t=>t.id===active.id);
   if(!timer||!['running','paused','complete'].includes(active.status)||!Number.isFinite(active.remaining)||(active.status==='running'&&!Number.isFinite(active.deadline)))active=null;
-  else active={...active,remaining:Math.max(0,Math.min(timer.duration,active.remaining))};
+  else {
+    active={...active,remaining:Math.max(0,Math.min(timer.duration,active.remaining))};
+    // Migrate the active v1 timer; preserve the saved timestamp during reload.
+    if(active.status!=='running')timer.elapsed=Core.elapsedAt(timer,active);
+  }
   return {timers,active};
 }
 function load(){
@@ -53,15 +57,20 @@ function renderList(){
   for(const timer of state.timers){
     const card=document.createElement('article');card.className='timer-card';card.style.setProperty('--timer-color',timer.color);
     const stripe=document.createElement('div');stripe.className='timer-stripe';stripe.setAttribute('aria-hidden','true');
-    const info=document.createElement('div');info.className='timer-info';
-    const name=document.createElement('h3');name.className='timer-name';name.textContent=timer.label;
-    const value=document.createElement('div');value.className='timer-value';value.textContent=display(timer.duration);
-    const meta=document.createElement('div');meta.className='timer-meta';meta.textContent=TONES[timer.tone];
+    const left=Core.timerRemaining(timer);
+    const info=document.createElement('button');info.type='button';info.className='timer-info';
+    info.setAttribute('aria-label',timer.label+' öffnen, '+display(left)+' verbleibend');
+    card.addEventListener('click',e=>{if(!e.target.closest('.timer-controls'))openTimer(timer.id,false);});
+    const name=document.createElement('span');name.className='timer-name';name.textContent=timer.label;
+    const value=document.createElement('span');value.className='timer-value';value.textContent=display(left);
+    const meta=document.createElement('span');meta.className='timer-meta';
+    meta.textContent=(left===0?'Abgelaufen · ':timer.elapsed>0?'Pausiert · ':'')+(timer.elapsed>0?'von '+display(timer.duration)+' · ':'')+TONES[timer.tone];
     info.append(name,value,meta);
     const controls=document.createElement('div');controls.className='timer-controls';
     const edit=iconButton('icon-button','Bearbeiten: '+timer.label,'edit-icon');edit.addEventListener('click',()=>editTimer(timer.id));
     const del=iconButton('icon-button','Löschen: '+timer.label,'trash-icon');del.addEventListener('click',()=>deleteTimer(timer.id));
-    const start=iconButton('start-button','Starten: '+timer.label,'play-icon');start.style.color=contrast(timer.color);start.addEventListener('click',()=>startTimer(timer.id));
+    const start=iconButton('start-button',(left===0?'Öffnen':timer.elapsed>0?'Fortsetzen':'Starten')+': '+timer.label,'play-icon');
+    start.style.color=contrast(timer.color);start.addEventListener('click',()=>openTimer(timer.id,true));
     controls.append(edit,del,start);card.append(stripe,info,controls);list.append(card);
   }
 }
@@ -76,7 +85,7 @@ document.querySelectorAll('[data-duration]').forEach(b=>b.addEventListener('clic
 createForm.addEventListener('submit',e=>{
   e.preventDefault();const duration=formDuration(createForm);
   if(!duration){$('createError').textContent='Bitte eine Dauer von mindestens einer Sekunde eingeben.';return;}
-  const timer={id:uuid(),label:nextLabel(),duration,color:COLORS[state.timers.length%COLORS.length],tone:'chime'};
+  const timer={id:uuid(),label:nextLabel(),duration,elapsed:0,color:COLORS[state.timers.length%COLORS.length],tone:'chime'};
   state.timers.push(timer);save();renderList();toast(timer.label+' erstellt');
 });
 const editForm=$('editForm');
@@ -90,7 +99,7 @@ editForm.elements.color.addEventListener('input',updateColors);
 editForm.addEventListener('input',()=>$('editError').textContent='');
 editForm.elements.tone.addEventListener('change',()=>{$('previewTone').disabled=editForm.elements.tone.value==='silent';});
 editForm.addEventListener('submit',e=>{
-  e.preventDefault();const timer=getTimer(currentEdit);if(!timer){$('editDialog').close();return;}
+  e.preventDefault();const timer=getTimer(currentEdit);if(!timer||state.active){$('editDialog').close();return;}
   const duration=formDuration(editForm),label=editForm.elements.label.value.trim();
   if(!label||!duration){$('editError').textContent='Bitte ein Label und eine Dauer von mindestens einer Sekunde angeben.';return;}
   Object.assign(timer,{duration,label,color:editForm.elements.color.value,tone:editForm.elements.tone.value});
@@ -113,7 +122,7 @@ async function unlockAudio(){
 }
 function playSignal(tone,alarm=true){
   stopAlarm();if(tone==='silent')return;
-  if(!audioContext||audioContext.state!=='running'){if(alarm)toast('Signalton nicht verfügbar. Tippe auf Neustart, um den Ton zu aktivieren.');return;}
+  if(!audioContext||audioContext.state!=='running'){if(alarm)toast('Signalton konnte nicht abgespielt werden.');return;}
   const patterns={
     chime:{notes:[[659,0,.7],[880,.18,.7],[988,.36,.95]],type:'sine',length:1.75},
     digital:{notes:[[880,0,.16],[880,.23,.16],[880,.46,.16],[1175,.72,.24]],type:'square',length:1.25},
@@ -151,31 +160,34 @@ async function requestWake(){
 function releaseWake(){
   const lock=wakeLock;wakeLock=null;wakeFailure=false;if(lock&&!lock.released)lock.release().catch(()=>{});updateWakeBadge();
 }
-function requestFullscreen(){
-  if(!document.fullscreenElement&&$('focus').requestFullscreen){try{$('focus').requestFullscreen().catch(()=>{});}catch{}}
-}
-function exitFullscreen(){
-  if(document.fullscreenElement&&document.exitFullscreen){try{document.exitFullscreen().catch(()=>{});}catch{}}
-}
-function startTimer(id){
-  if(state.active){syncView();toast('Es ist bereits ein Timer aktiv.');return;}
+function openTimer(id,run=false){
+  if(state.active){syncView();toast('Es ist bereits ein Timer geöffnet.');return;}
   const timer=getTimer(id);if(!timer)return;
-  unlockAudio();state.active=Core.newSession(timer);save();syncView();requestFullscreen();requestWake();
+  state.active=Core.newSession(timer,Date.now(),run);
+  if(state.active.status==='running')unlockAudio();
+  save();syncView();
+}
+function persistElapsed(){
+  const timer=activeTimer();
+  if(timer)timer.elapsed=Core.elapsedAt(timer,state.active);
 }
 function endSession(){
-  stopAlarm();state.active=null;save();releaseWake();exitFullscreen();syncView();renderList();document.title='Zeitkreis – Timer';
+  // Returning to the list pauses and releases the active timer, never resets it.
+  persistElapsed();stopAlarm();state.active=null;save();releaseWake();syncView();renderList();document.title='Zeitkreis – Timer';
 }
 function completeTimer(timer){
   if(!state.active||state.active.status!=='running')return;
-  state.active={...state.active,status:'complete',remaining:0,deadline:null};save();releaseWake();if(timer.tone!=='silent')playSignal(timer.tone);
+  state.active={...state.active,status:'complete',remaining:0,deadline:null};
+  persistElapsed();save();releaseWake();if(timer.tone!=='silent')playSignal(timer.tone);
 }
 function syncView(){
   const timer=activeTimer();
   if(!timer){
-    $('overview').hidden=false;$('focus').hidden=true;document.body.classList.remove('no-scroll');activeViewId=null;releaseWake();document.title='Zeitkreis – Timer';return;
+    $('overview').hidden=false;$('focus').hidden=true;document.body.classList.remove('no-scroll');lastSecond=null;lastStatus=null;lastDeadline=null;releaseWake();document.title='Zeitkreis – Timer';return;
   }
   $('overview').hidden=true;$('focus').hidden=false;document.body.classList.add('no-scroll');$('focus').style.setProperty('--timer-color',timer.color);$('toggleTimer').style.color=contrast(timer.color);$('focusLabel').textContent=timer.label;
-  if(activeViewId!==timer.id){activeViewId=timer.id;$('fullScreen').hidden=!$('focus').requestFullscreen||document.fullscreenEnabled===false;}
+  if($('editDialog').open)$('editDialog').close();
+  if($('deleteDialog').open)$('deleteDialog').close();
   tick();if(state.active?.status==='running')requestWake();else releaseWake();
 }
 function formatEnd(deadline){
@@ -186,7 +198,7 @@ function formatEnd(deadline){
 let lastStatus=null,lastSecond=null,lastDeadline=null;
 function tick(){
   const timer=activeTimer();if(!timer)return;
-  let left=Core.remaining(state.active);
+  let left=Math.min(timer.duration,Core.remaining(state.active));
   if(state.active.status==='running'&&left<=0){completeTimer(timer);left=0;}
   const status=state.active.status;
   $('ring').style.setProperty('--progress',Core.progress(left,timer.duration)+'%');
@@ -203,31 +215,34 @@ function tick(){
     $('focus').classList.toggle('completed',status==='complete');
     $('focusStatus').textContent=status==='running'?'Läuft':status==='paused'?'Pausiert':'Zeit abgelaufen';
     $('timeCaption').textContent=status==='complete'?'FERTIG':'VERBLEIBEND';
-    const btn=$('toggleTimer');if(status==='running'){btn.innerHTML='<span class="pause-icon" aria-hidden="true"></span>';btn.setAttribute('aria-label','Pausieren');btn.title='Pausieren';}
+    const btn=$('toggleTimer');btn.disabled=status==='complete';if(status==='running'){btn.innerHTML='<span class="pause-icon" aria-hidden="true"></span>';btn.setAttribute('aria-label','Pausieren');btn.title='Pausieren';}
     else if(status==='paused'){btn.innerHTML='<span class="play-icon" aria-hidden="true"></span>';btn.setAttribute('aria-label','Fortsetzen');btn.title='Fortsetzen';}
-    else{btn.innerHTML='<span class="restart-icon" aria-hidden="true">↻</span>';btn.setAttribute('aria-label','Neu starten');btn.title='Neu starten';}
-    $('finishTime').textContent=status==='running'?formatEnd(state.active.deadline):status==='paused'?'Timer ist pausiert':'Timer abgeschlossen';
+    else{btn.innerHTML='<span class="play-icon" aria-hidden="true"></span>';btn.setAttribute('aria-label','Zurücksetzen erforderlich');btn.title='Zum erneuten Starten zuerst zurücksetzen';}
+    $('finishTime').textContent=status==='running'?formatEnd(state.active.deadline):status==='paused'?'Timer ist pausiert':'Zum erneuten Starten zurücksetzen';
     updateWakeBadge();
   }
 }
 $('toggleTimer').addEventListener('click',()=>{
   const timer=activeTimer();if(!timer)return;
-  unlockAudio();stopAlarm();state.active=Core.toggle(state.active,timer.duration);save();tick();
+  tick();if(state.active.status==='complete')return;
+  unlockAudio();stopAlarm();
+  const next=Core.toggle(state.active,timer.duration);
+  if(next.status==='complete'&&state.active.status==='running'){completeTimer(timer);tick();return;}
+  state.active=next;persistElapsed();save();tick();
   if(state.active.status==='running'){requestWake();}else releaseWake();
 });
 $('resetTimer').addEventListener('click',()=>{
-  const timer=activeTimer();if(!timer)return;stopAlarm();state.active=Core.reset(state.active,timer.duration);save();releaseWake();tick();
+  const timer=activeTimer();if(!timer)return;stopAlarm();timer.elapsed=0;state.active=Core.reset(state.active,timer.duration);save();releaseWake();tick();
 });
 $('exitFocus').addEventListener('click',endSession);
 $('muteAlarm').addEventListener('click',stopAlarm);
-$('fullScreen').addEventListener('click',()=>document.fullscreenElement?exitFullscreen():requestFullscreen());
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'){tick();requestWake();}else releaseWake();});
 window.addEventListener('pageshow',()=>{tick();requestWake();});
 window.addEventListener('storage',e=>{
   if(e.key!==KEY)return;
   const previous=state.active;
   state=load();if(!state.active||state.active.status!=='complete'||previous?.id!==state.active.id)stopAlarm();
-  if(!state.active&&document.fullscreenElement)exitFullscreen();renderList();syncView();
+  renderList();syncView();
 });
 window.addEventListener('beforeinstallprompt',e=>{e.preventDefault();installPrompt=e;$('install').hidden=false;});
 window.addEventListener('appinstalled',()=>{installPrompt=null;$('install').hidden=true;toast('Zeitkreis installiert');});

@@ -10,7 +10,7 @@
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="apple-touch-icon" href="./icon-192.png">
   <link rel="icon" type="image/png" href="./icon-192.png">
-  <link rel="stylesheet" href="./style.css">
+  <link rel="stylesheet" href="./style.css?v=2">
   <title>Zeitkreis – Timer</title>
 </head>
 <body>
@@ -19,10 +19,6 @@
       <div class="brand"><span class="brand-mark" aria-hidden="true"></span><span>Zeitkreis<span class="brand-dot">.</span></span></div>
       <button id="install" class="button secondary install" type="button"><span class="download-icon" aria-hidden="true">↓</span><span>App installieren</span></button>
     </header>
-    <section class="intro">
-      <div><h1>Deine Timer</h1></div>
-      <span class="timer-count" id="count">0 Timer</span>
-    </section>
     <div class="workspace">
       <section class="panel create-panel" aria-labelledby="createTitle">
         <h2 id="createTitle">Neuer Timer</h2>
@@ -46,7 +42,7 @@
         </form>
       </section>
       <section class="library" aria-labelledby="libraryTitle">
-        <h2 id="libraryTitle">Gespeichert</h2>
+        <div class="library-heading"><h2 id="libraryTitle">Gespeichert</h2><span class="timer-count" id="count">0 Timer</span></div>
         <div id="timerList" class="timer-list"></div>
         <div id="empty" class="empty">
           <div class="empty-icon" aria-hidden="true"><span></span></div>
@@ -59,9 +55,8 @@
   </main>
   <section id="focus" class="focus" hidden aria-label="Aktiver Timer">
     <header class="focus-top">
-      <button class="button secondary" id="exitFocus" type="button"><span aria-hidden="true">×</span> Beenden</button>
+      <button class="button secondary" id="exitFocus" type="button"><span aria-hidden="true">‹</span> Zurück</button>
       <div id="wakeBadge" class="wake-badge" role="status"><span class="wake-dot"></span><span id="wakeText">Bildschirm</span></div>
-      <button class="icon-button fullscreen-btn" id="fullScreen" type="button" aria-label="Vollbild umschalten" title="Vollbild umschalten"><span class="fullscreen-icon" aria-hidden="true"></span></button>
     </header>
     <div class="focus-main">
       <h1 id="focusLabel">Timer</h1>
@@ -121,7 +116,7 @@
     <button class="button primary wide" data-close="installDialog">Verstanden</button>
   </dialog>
   <div id="toast" class="toast" role="status" hidden></div>
-  <script src="./timer-core.js" defer></script>
-  <script src="./app.js" defer></script>
+  <script src="./timer-core.js?v=2" defer></script>
+  <script src="./app.js?v=2" defer></script>
 </body>
 </html>

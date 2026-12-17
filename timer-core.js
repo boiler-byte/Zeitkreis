@@ -12,20 +12,28 @@
   function remaining(session,now=Date.now()){
     return Math.max(0,session.status==='running'?session.deadline-now:session.remaining);
   }
-  function newSession(timer,now=Date.now()){
-    return {id:timer.id,status:'running',deadline:now+timer.duration,remaining:timer.duration};
+  // Elapsed time is owned by each saved timer, not by the open view.
+  function timerRemaining(timer){
+    return Math.max(0,timer.duration-Math.max(0,Number(timer.elapsed)||0));
+  }
+  function newSession(timer,now=Date.now(),run=true){
+    const left=timerRemaining(timer);
+    const status=left<=0?'complete':run?'running':'paused';
+    return {id:timer.id,status,deadline:status==='running'?now+left:null,remaining:left};
+  }
+  function elapsedAt(timer,session,now=Date.now()){
+    // Preserve spent time even when a timer's configured duration was shortened.
+    return Math.max(0,Number(timer.elapsed)||0,timer.duration-Math.min(timer.duration,remaining(session,now)));
   }
   function toggle(session,total,now=Date.now()){
-    if(session.status==='running'){
-      const left=remaining(session,now);
-      return {...session,status:left>0?'paused':'complete',remaining:left,deadline:null};
-    }
-    const left=session.status==='complete'?total:remaining(session,now);
+    const left=Math.min(total,remaining(session,now));
+    if(left<=0||session.status==='complete')return {...session,status:'complete',remaining:0,deadline:null};
+    if(session.status==='running')return {...session,status:'paused',remaining:left,deadline:null};
     return {...session,status:'running',remaining:left,deadline:now+left};
   }
   function reset(session,total){return {...session,status:'paused',remaining:total,deadline:null};}
   function progress(left,total){return Math.max(0,Math.min(100,left/total*100));}
-  const api={duration,split,remaining,newSession,toggle,reset,progress};
+  const api={duration,split,remaining,timerRemaining,newSession,elapsedAt,toggle,reset,progress};
   if(typeof module!=='undefined'&&module.exports)module.exports=api;
   else root.TimerCore=api;
 })(typeof globalThis!=='undefined'?globalThis:this);
