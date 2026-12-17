@@ -10,7 +10,7 @@
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="apple-touch-icon" href="./icon-192.png">
   <link rel="icon" type="image/png" href="./icon-192.png">
-  <link rel="stylesheet" href="./style.css?v=2">
+  <link rel="stylesheet" href="./style.css?v=5">
   <title>Zeitkreis – Timer</title>
 </head>
 <body>
@@ -20,9 +20,7 @@
       <button id="install" class="button secondary install" type="button"><span class="download-icon" aria-hidden="true">↓</span><span>App installieren</span></button>
     </header>
     <div class="workspace">
-      <section class="panel create-panel" aria-labelledby="createTitle">
-        <h2 id="createTitle">Neuer Timer</h2>
-        <p>Wie lange soll dein Timer laufen?</p>
+      <section class="panel create-panel" aria-label="Neuen Timer erstellen">
         <form id="createForm">
           <div class="duration-inputs">
             <label><input id="createDays" name="days" type="number" min="0" max="9999" step="1" value="0" inputmode="numeric" required><span>Tage</span></label>
@@ -51,7 +49,6 @@
         </div>
       </section>
     </div>
-    <footer><span class="local-icon" aria-hidden="true">●</span> Timer werden auf diesem Gerät gespeichert.</footer>
   </main>
   <section id="focus" class="focus" hidden aria-label="Aktiver Timer">
     <header class="focus-top">
@@ -61,15 +58,23 @@
     <div class="focus-main">
       <h1 id="focusLabel">Timer</h1>
       <div id="focusStatus" class="focus-status" role="status">Läuft</div>
-      <div class="ring" id="ring" style="--progress:100%">
-        <div class="ring-center">
-          <div id="daysDisplay" class="days-display" hidden></div>
-          <div id="countdown" class="countdown" role="timer" aria-label="Verbleibende Zeit">00:05:00</div>
-          <div class="time-caption" id="timeCaption">VERBLEIBEND</div>
-          <button class="play-pause" id="toggleTimer" type="button" aria-label="Pausieren"><span class="pause-icon" aria-hidden="true"></span></button>
-        </div>
-      </div>
+      <button class="ring" id="ring" type="button" aria-label="Timer starten" style="--progress:100%">
+        <span class="ring-center">
+          <span id="daysDisplay" class="days-display" hidden></span>
+          <span id="countdown" class="countdown" role="timer" aria-label="Verbleibende Zeit">00:05:00</span>
+          <span class="time-caption" id="timeCaption">VERBLEIBEND</span>
+          <span class="play-pause" id="toggleIcon" aria-hidden="true"><span class="play-icon"></span></span>
+        </span>
+      </button>
       <p class="focus-end" id="finishTime"></p>
+      <div class="minute-actions">
+        <button id="subtractMinute" class="button secondary subtract-minute" type="button">-1 Minute</button>
+        <button id="addMinute" class="button secondary add-minute" type="button">+1 Minute</button>
+      </div>
+      <dl class="timer-stats">
+        <div><dt>Verstrichen</dt><dd id="elapsedDisplay">00:00:00</dd></div>
+        <div><dt>Erster Start</dt><dd id="startDisplay">Noch nicht gestartet</dd></div>
+      </dl>
       <div class="focus-actions">
         <button id="resetTimer" class="button secondary" type="button"><span aria-hidden="true" class="reset-icon">↻</span> Zurücksetzen</button>
         <button id="muteAlarm" class="button secondary" type="button" hidden>Signal stoppen</button>
@@ -101,9 +106,21 @@
       <label class="field">Signalton
         <span class="tone-row"><select name="tone"><option value="chime">Klangschale</option><option value="digital">Digital</option><option value="bell">Glocke</option><option value="silent">Lautlos</option></select><button class="button secondary" type="button" id="previewTone">Probehören</button></span>
       </label>
+      <label class="field interval-field">Signal-Intervall
+        <span class="interval-row"><input id="signalInterval" name="signalInterval" type="number" min="0" max="300" step="5" value="0" inputmode="numeric" required aria-describedby="intervalHint"><span>Sekunden</span></span>
+        <span id="intervalHint" class="field-hint">0 = aus · Gong alle 5–300 Sekunden ab dem letzten Start.</span>
+      </label>
       <p class="form-error" id="editError" role="alert"></p>
-      <button class="button primary wide" type="submit">Änderungen speichern</button>
+      <div class="edit-actions">
+        <button class="button primary wide" type="submit">Änderungen speichern</button>
+        <button class="button secondary wide" type="button" id="createCopy">Neuen Timer erstellen</button>
+      </div>
     </form>
+  </dialog>
+  <dialog id="resetDialog" class="dialog compact" aria-labelledby="resetTitle">
+    <h2 id="resetTitle">Timer zurücksetzen?</h2>
+    <p>Die ursprüngliche Dauer wird wiederhergestellt. Verstrichene Zeit, Startdatum und Zeitänderungen werden gelöscht.</p>
+    <div class="dialog-actions"><button class="button secondary" type="button" data-close="resetDialog" autofocus>Abbrechen</button><button class="button danger" type="button" id="confirmReset">Zurücksetzen</button></div>
   </dialog>
   <dialog id="deleteDialog" class="dialog compact">
     <h2>Timer löschen?</h2><p id="deleteText"></p>
@@ -116,7 +133,7 @@
     <button class="button primary wide" data-close="installDialog">Verstanden</button>
   </dialog>
   <div id="toast" class="toast" role="status" hidden></div>
-  <script src="./timer-core.js?v=2" defer></script>
-  <script src="./app.js?v=2" defer></script>
+  <script src="./timer-core.js?v=5" defer></script>
+  <script src="./app.js?v=5" defer></script>
 </body>
 </html>

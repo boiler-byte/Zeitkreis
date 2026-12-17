@@ -5,21 +5,26 @@ const KEY='zeitkreis.state.v1';
 const DEFAULT_COLOR='#c5ef85';
 const TONES={chime:'Klangschale',digital:'Digital',bell:'Glocke',silent:'Lautlos'};
 const COLORS=['#c5ef85','#81d9ff','#c4a4ff','#ffad89','#ff8daf'];
+const START_FORMAT=new Intl.DateTimeFormat('de-DE',{dateStyle:'medium',timeStyle:'short'});
 const MAX_DURATION=Core.duration({days:9999,hours:23,minutes:59,seconds:59});
-let storageError=false, toastTimeout, currentEdit=null, currentDelete=null;
-let wakeLock=null, wakePending=false, wakeFailure=false, installPrompt=null, audioContext=null, alarmNodes=[], alarmTimer=null;
+let storageError=false, toastTimeout, currentEdit=null, currentDelete=null, currentReset=null;
+let wakeLock=null, wakePending=false, wakeFailure=false, installPrompt=null, audioContext=null, alarmNodes=[], alarmTimer=null, gongNodes=[];
 let state=load();
 function normalize(input){
   if(!input||!Array.isArray(input.timers))return {timers:[],active:null};
   const timers=input.timers.filter(t=>t&&typeof t.id==='string'&&typeof t.label==='string'&&Number.isInteger(t.duration)&&t.duration>=1000&&t.duration<=MAX_DURATION)
-    .map(t=>({...t,color:/^#[0-9a-f]{6}$/i.test(t.color)?t.color:DEFAULT_COLOR,tone:Object.hasOwn(TONES,t.tone)?t.tone:'chime',elapsed:Number.isFinite(t.elapsed)?Math.max(0,t.elapsed):0}));
+    .map(t=>({...t,color:/^#[0-9a-f]{6}$/i.test(t.color)?t.color:DEFAULT_COLOR,tone:Object.hasOwn(TONES,t.tone)?t.tone:'chime',elapsed:Number.isFinite(t.elapsed)?Math.max(0,t.elapsed):0,added:Number.isFinite(t.added)?Math.max(-t.duration,t.added):0,startedAt:typeof t.startedAt==='string'&&Number.isFinite(Date.parse(t.startedAt))?t.startedAt:null,signalInterval:Core.validInterval(t.signalInterval)?t.signalInterval:0,lastUsedAt:Number.isFinite(t.lastUsedAt)?t.lastUsedAt:Number.isFinite(Date.parse(t.startedAt))?Date.parse(t.startedAt):null}));
   let active=input.active;
   const timer=active&&timers.find(t=>t.id===active.id);
   if(!timer||!['running','paused','complete'].includes(active.status)||!Number.isFinite(active.remaining)||(active.status==='running'&&!Number.isFinite(active.deadline)))active=null;
   else {
-    active={...active,remaining:Math.max(0,Math.min(timer.duration,active.remaining))};
-    // Migrate the active v1 timer; preserve the saved timestamp during reload.
-    if(active.status!=='running')timer.elapsed=Core.elapsedAt(timer,active);
+    active={...active,remaining:Math.max(0,Math.min(Core.totalDuration(timer),active.remaining))};
+    // Keep the latest start anchor across reloads. Older versions had no interval.
+    if(Number.isFinite(active.lastStartedAt))timer.lastUsedAt=Math.max(timer.lastUsedAt??-Infinity,active.lastStartedAt);
+    active.lastStartedAt=Number.isFinite(active.lastStartedAt)?active.lastStartedAt:active.status==='running'?Date.now():null;
+    active.signalIndex=Number.isInteger(active.signalIndex)&&active.signalIndex>=0?active.signalIndex:0;
+    // Recover elapsed time from the deadline after reloading, including v1/v2 data.
+    timer.elapsed=Core.elapsedAt(timer,active);
   }
   return {timers,active};
 }
@@ -37,8 +42,8 @@ function getTimer(id){return state.timers.find(t=>t.id===id);}
 function activeTimer(){return state.active&&getTimer(state.active.id);}
 function uuid(){return globalThis.crypto?.randomUUID?.()??'timer-'+Date.now()+'-'+Math.random().toString(36).slice(2);}
 function pad(n){return String(n).padStart(2,'0');}
-function display(ms){
-  const {days,hours,minutes,seconds}=Core.split(ms);
+function display(ms,round=Math.ceil){
+  const {days,hours,minutes,seconds}=Core.split(ms,round);
   const hhmmss=pad(hours)+':'+pad(minutes)+':'+pad(seconds);
   return days?days+' T · '+hhmmss:hhmmss;
 }
@@ -54,7 +59,7 @@ function iconButton(className,label,icon){
 }
 function renderList(){
   const list=$('timerList');list.replaceChildren();$('count').textContent=state.timers.length+' Timer';$('empty').hidden=state.timers.length>0;
-  for(const timer of state.timers){
+  for(const timer of [...state.timers].sort(Core.byLastUse)){
     const card=document.createElement('article');card.className='timer-card';card.style.setProperty('--timer-color',timer.color);
     const stripe=document.createElement('div');stripe.className='timer-stripe';stripe.setAttribute('aria-hidden','true');
     const left=Core.timerRemaining(timer);
@@ -64,7 +69,7 @@ function renderList(){
     const name=document.createElement('span');name.className='timer-name';name.textContent=timer.label;
     const value=document.createElement('span');value.className='timer-value';value.textContent=display(left);
     const meta=document.createElement('span');meta.className='timer-meta';
-    meta.textContent=(left===0?'Abgelaufen · ':timer.elapsed>0?'Pausiert · ':'')+(timer.elapsed>0?'von '+display(timer.duration)+' · ':'')+TONES[timer.tone];
+    meta.textContent=(left===0?'Abgelaufen · ':timer.elapsed>0?'Pausiert · ':'')+(timer.elapsed>0||timer.added!==0?'von '+display(Core.totalDuration(timer))+' · ':'')+TONES[timer.tone]+(timer.signalInterval?' · Gong alle '+timer.signalInterval+' s':'');
     info.append(name,value,meta);
     const controls=document.createElement('div');controls.className='timer-controls';
     const edit=iconButton('icon-button','Bearbeiten: '+timer.label,'edit-icon');edit.addEventListener('click',()=>editTimer(timer.id));
@@ -85,26 +90,35 @@ document.querySelectorAll('[data-duration]').forEach(b=>b.addEventListener('clic
 createForm.addEventListener('submit',e=>{
   e.preventDefault();const duration=formDuration(createForm);
   if(!duration){$('createError').textContent='Bitte eine Dauer von mindestens einer Sekunde eingeben.';return;}
-  const timer={id:uuid(),label:nextLabel(),duration,elapsed:0,color:COLORS[state.timers.length%COLORS.length],tone:'chime'};
+  const timer={id:uuid(),label:nextLabel(),duration,elapsed:0,added:0,startedAt:null,lastUsedAt:null,signalInterval:0,color:COLORS[state.timers.length%COLORS.length],tone:'chime'};
   state.timers.push(timer);save();renderList();toast(timer.label+' erstellt');
 });
 const editForm=$('editForm');
 function updateColors(){const color=editForm.elements.color.value.toLowerCase();document.querySelectorAll('.swatch').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.color===color)));}
 function editTimer(id){
   const timer=getTimer(id);if(!timer)return;
-  currentEdit=id;editForm.elements.label.value=timer.label;fillDuration(editForm,timer.duration);editForm.elements.color.value=timer.color;editForm.elements.tone.value=timer.tone;$('previewTone').disabled=timer.tone==='silent';$('editError').textContent='';updateColors();$('editDialog').showModal();
+  currentEdit=id;editForm.elements.label.value=timer.label;fillDuration(editForm,timer.duration);editForm.elements.color.value=timer.color;editForm.elements.tone.value=timer.tone;editForm.elements.signalInterval.value=timer.signalInterval;$('previewTone').disabled=timer.tone==='silent';$('editError').textContent='';updateColors();$('editDialog').showModal();
 }
 document.querySelectorAll('.swatch').forEach(b=>b.addEventListener('click',()=>{editForm.elements.color.value=b.dataset.color;updateColors();}));
 editForm.elements.color.addEventListener('input',updateColors);
 editForm.addEventListener('input',()=>$('editError').textContent='');
 editForm.elements.tone.addEventListener('change',()=>{$('previewTone').disabled=editForm.elements.tone.value==='silent';});
-editForm.addEventListener('submit',e=>{
-  e.preventDefault();const timer=getTimer(currentEdit);if(!timer||state.active){$('editDialog').close();return;}
+function saveEditedTimer(asCopy){
+  if(!editForm.reportValidity())return;
+  const timer=getTimer(currentEdit);if(!timer||state.active){$('editDialog').close();return;}
   const duration=formDuration(editForm),label=editForm.elements.label.value.trim();
   if(!label||!duration){$('editError').textContent='Bitte ein Label und eine Dauer von mindestens einer Sekunde angeben.';return;}
-  Object.assign(timer,{duration,label,color:editForm.elements.color.value,tone:editForm.elements.tone.value});
-  save();renderList();$('editDialog').close();toast('Änderungen gespeichert');
-});
+  const signalInterval=Number(editForm.elements.signalInterval.value);
+  if(!Core.validInterval(signalInterval)||editForm.elements.signalInterval.value===''){$('editError').textContent='Bitte 0 bis 300 Sekunden in 5er-Schritten eingeben.';return;}
+  const settings={duration,label,color:editForm.elements.color.value,tone:editForm.elements.tone.value,signalInterval};
+  if(asCopy){
+    const copy=Core.resetTimer({id:uuid(),lastUsedAt:null,...settings});
+    state.timers.push(copy);
+  }else {Object.assign(timer,settings);timer.added=Math.max(-timer.duration,timer.added);}
+  save();renderList();$('editDialog').close();toast(asCopy?'Neuer Timer erstellt':'Änderungen gespeichert');
+}
+editForm.addEventListener('submit',e=>{e.preventDefault();saveEditedTimer(false);});
+$('createCopy').addEventListener('click',()=>saveEditedTimer(true));
 $('editDialog').addEventListener('close',()=>{stopAlarm();currentEdit=null;});
 $('editDialog').addEventListener('cancel',()=>stopAlarm());
 $('previewTone').addEventListener('click',async()=>{if(editForm.elements.tone.value==='silent')return;await unlockAudio();playSignal(editForm.elements.tone.value,false);});
@@ -143,6 +157,38 @@ function stopAlarm(){
   clearTimeout(alarmTimer);for(const oscillator of alarmNodes){try{oscillator.stop();}catch{}}
   alarmNodes=[];$('muteAlarm').hidden=true;
 }
+function stopGong(){
+  for(const node of gongNodes){try{node.stop();}catch{}}
+  gongNodes=[];
+}
+function playGong(){
+  if(!audioContext||audioContext.state!=='running')return false;
+  stopGong();
+  try{
+    const start=audioContext.currentTime+.02;
+    // Single struck gong, with an inharmonic metallic overtone tail.
+    for(const [freq,level,decay] of [[196,.16,1.9],[298,.065,1.45],[427,.043,1.1],[623,.022,.7]]){
+      const osc=audioContext.createOscillator(),gain=audioContext.createGain();
+      osc.type='sine';osc.frequency.value=freq;
+      gain.gain.setValueAtTime(.0001,start);
+      gain.gain.exponentialRampToValueAtTime(level,start+.035);
+      gain.gain.exponentialRampToValueAtTime(.0001,start+decay);
+      osc.connect(gain);gain.connect(audioContext.destination);
+      osc.start(start);osc.stop(start+decay+.02);gongNodes.push(osc);
+    }
+    return true;
+  }catch{stopGong();return false;}
+}
+function checkInterval(timer,now){
+  const session=state.active;
+  const index=Core.dueSignalIndex(session,timer.signalInterval,now);
+  if(index<=session.signalIndex)return;
+  // Wall-clock indexing prevents missed/duplicate beats and avoids a burst
+  // of old gongs after background throttling. Do not shift the rhythm.
+  session.signalIndex=index;
+  // A tab with no unlocked audio must not consume another tab's audible gong.
+  if(playGong()){persistElapsed();save();}
+}
 function updateWakeBadge(){
   const badge=$('wakeBadge');badge.classList.toggle('on',!!wakeLock&&!wakeLock.released);
   $('wakeText').textContent=state.active?.status!=='running'?'Wake Lock inaktiv':wakeLock&&!wakeLock.released?'Bildschirm bleibt an':!('wakeLock'in navigator)?'Wake Lock nicht unterstützt':wakeFailure?'Wake Lock nicht verfügbar':'Wake Lock wird aktiviert';
@@ -163,8 +209,9 @@ function releaseWake(){
 function openTimer(id,run=false){
   if(state.active){syncView();toast('Es ist bereits ein Timer geöffnet.');return;}
   const timer=getTimer(id);if(!timer)return;
-  state.active=Core.newSession(timer,Date.now(),run);
-  if(state.active.status==='running')unlockAudio();
+  const now=Date.now();
+  state.active=Core.newSession(timer,now,run);
+  if(state.active.status==='running'){Core.markStarted(timer,now);unlockAudio();}
   save();syncView();
 }
 function persistElapsed(){
@@ -173,19 +220,20 @@ function persistElapsed(){
 }
 function endSession(){
   // Returning to the list pauses and releases the active timer, never resets it.
-  persistElapsed();stopAlarm();state.active=null;save();releaseWake();syncView();renderList();document.title='Zeitkreis – Timer';
+  persistElapsed();stopAlarm();stopGong();state.active=null;save();releaseWake();syncView();renderList();document.title='Zeitkreis – Timer';
 }
 function completeTimer(timer){
   if(!state.active||state.active.status!=='running')return;
-  state.active={...state.active,status:'complete',remaining:0,deadline:null};
+  stopGong();state.active={...state.active,status:'complete',remaining:0,deadline:null};
   persistElapsed();save();releaseWake();if(timer.tone!=='silent')playSignal(timer.tone);
 }
 function syncView(){
   const timer=activeTimer();
+  if($('resetDialog').open&&(!timer||currentReset!==timer.id))$('resetDialog').close();
   if(!timer){
     $('overview').hidden=false;$('focus').hidden=true;document.body.classList.remove('no-scroll');lastSecond=null;lastStatus=null;lastDeadline=null;releaseWake();document.title='Zeitkreis – Timer';return;
   }
-  $('overview').hidden=true;$('focus').hidden=false;document.body.classList.add('no-scroll');$('focus').style.setProperty('--timer-color',timer.color);$('toggleTimer').style.color=contrast(timer.color);$('focusLabel').textContent=timer.label;
+  $('overview').hidden=true;$('focus').hidden=false;document.body.classList.add('no-scroll');$('focus').style.setProperty('--timer-color',timer.color);$('focus').style.setProperty('--timer-ink',contrast(timer.color));$('focusLabel').textContent=timer.label;
   if($('editDialog').open)$('editDialog').close();
   if($('deleteDialog').open)$('deleteDialog').close();
   tick();if(state.active?.status==='running')requestWake();else releaseWake();
@@ -198,10 +246,18 @@ function formatEnd(deadline){
 let lastStatus=null,lastSecond=null,lastDeadline=null;
 function tick(){
   const timer=activeTimer();if(!timer)return;
-  let left=Math.min(timer.duration,Core.remaining(state.active));
+  const total=Core.totalDuration(timer);
+  const now=Date.now();
+  let left=Math.min(total,Core.remaining(state.active,now));
   if(state.active.status==='running'&&left<=0){completeTimer(timer);left=0;}
   const status=state.active.status;
-  $('ring').style.setProperty('--progress',Core.progress(left,timer.duration)+'%');
+  $('subtractMinute').disabled=left<=0;
+  if(status==='running')checkInterval(timer,now);
+  $('ring').style.setProperty('--progress',Core.progress(left,total)+'%');
+  const elapsedText=display(Core.elapsedAt(timer,state.active),Math.floor);
+  if($('elapsedDisplay').textContent!==elapsedText)$('elapsedDisplay').textContent=elapsedText;
+  const startText=timer.startedAt?START_FORMAT.format(new Date(timer.startedAt)):timer.elapsed>0||state.active.status==='running'?'Nicht erfasst':'Noch nicht gestartet';
+  if($('startDisplay').textContent!==startText)$('startDisplay').textContent=startText;
   const second=Math.ceil(left/1000);
   if(lastSecond!==second||lastStatus!==status||$('countdown').dataset.timer!==timer.id){
     lastSecond=second;$('countdown').dataset.timer=timer.id;
@@ -215,33 +271,60 @@ function tick(){
     $('focus').classList.toggle('completed',status==='complete');
     $('focusStatus').textContent=status==='running'?'Läuft':status==='paused'?'Pausiert':'Zeit abgelaufen';
     $('timeCaption').textContent=status==='complete'?'FERTIG':'VERBLEIBEND';
-    const btn=$('toggleTimer');btn.disabled=status==='complete';if(status==='running'){btn.innerHTML='<span class="pause-icon" aria-hidden="true"></span>';btn.setAttribute('aria-label','Pausieren');btn.title='Pausieren';}
-    else if(status==='paused'){btn.innerHTML='<span class="play-icon" aria-hidden="true"></span>';btn.setAttribute('aria-label','Fortsetzen');btn.title='Fortsetzen';}
-    else{btn.innerHTML='<span class="play-icon" aria-hidden="true"></span>';btn.setAttribute('aria-label','Zurücksetzen erforderlich');btn.title='Zum erneuten Starten zuerst zurücksetzen';}
-    $('finishTime').textContent=status==='running'?formatEnd(state.active.deadline):status==='paused'?'Timer ist pausiert':'Zum erneuten Starten zurücksetzen';
+    const btn=$('ring'),glyph=$('toggleIcon');
+    btn.disabled=status==='complete';
+    glyph.innerHTML=status==='running'?'<span class="pause-icon"></span>':'<span class="play-icon"></span>';
+    const action=status==='running'?'Pausieren':status==='paused'?'Starten oder fortsetzen':'Zeit abgelaufen. Zurücksetzen oder eine Minute hinzufügen.';
+    btn.setAttribute('aria-label',action);btn.title=action;
+    $('finishTime').textContent=status==='running'?formatEnd(state.active.deadline):status==='paused'?'Timer ist pausiert':'Zurücksetzen oder +1 Minute hinzufügen';
     updateWakeBadge();
   }
 }
-$('toggleTimer').addEventListener('click',()=>{
+$('ring').addEventListener('click',()=>{
   const timer=activeTimer();if(!timer)return;
   tick();if(state.active.status==='complete')return;
-  unlockAudio();stopAlarm();
-  const next=Core.toggle(state.active,timer.duration);
+  unlockAudio();stopAlarm();stopGong();
+  const now=Date.now();
+  const next=Core.toggle(state.active,Core.totalDuration(timer),now);
   if(next.status==='complete'&&state.active.status==='running'){completeTimer(timer);tick();return;}
-  state.active=next;persistElapsed();save();tick();
+  state.active=next;if(next.status==='running')Core.markStarted(timer,now);persistElapsed();save();tick();
   if(state.active.status==='running'){requestWake();}else releaseWake();
 });
 $('resetTimer').addEventListener('click',()=>{
-  const timer=activeTimer();if(!timer)return;stopAlarm();timer.elapsed=0;state.active=Core.reset(state.active,timer.duration);save();releaseWake();tick();
+  const timer=activeTimer();if(!timer)return;
+  currentReset=timer.id;$('resetDialog').showModal();
+});
+$('confirmReset').addEventListener('click',()=>{
+  const timer=activeTimer();
+  if(!timer||timer.id!==currentReset){$('resetDialog').close();return;}
+  stopAlarm();stopGong();Core.resetTimer(timer);
+  state.active=Core.reset(state.active,timer.duration);save();releaseWake();tick();$('resetDialog').close();
+});
+$('resetDialog').addEventListener('close',()=>{currentReset=null;});
+$('subtractMinute').addEventListener('click',()=>{
+  const timer=activeTimer();if(!timer)return;
+  tick();if(state.active.status==='complete')return;
+  const wasRunning=state.active.status==='running';
+  const next=Core.subtractMinute(timer,state.active);
+  if(wasRunning&&next.status==='complete'){completeTimer(timer);tick();return;}
+  state.active=next;save();tick();
+  if(state.active.status!=='running')releaseWake();
+});
+$('addMinute').addEventListener('click',()=>{
+  const timer=activeTimer();if(!timer)return;
+  tick();stopAlarm();
+  state.active=Core.addMinute(timer,state.active);
+  save();tick();if(state.active.status==='running')requestWake();else releaseWake();
 });
 $('exitFocus').addEventListener('click',endSession);
 $('muteAlarm').addEventListener('click',stopAlarm);
-document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'){tick();requestWake();}else releaseWake();});
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'){tick();requestWake();}else {if(state.active){persistElapsed();save();}releaseWake();}});
 window.addEventListener('pageshow',()=>{tick();requestWake();});
 window.addEventListener('storage',e=>{
   if(e.key!==KEY)return;
   const previous=state.active;
   state=load();if(!state.active||state.active.status!=='complete'||previous?.id!==state.active.id)stopAlarm();
+  if(!state.active||state.active.status!=='running'||previous?.id!==state.active.id||previous?.lastStartedAt!==state.active.lastStartedAt)stopGong();
   renderList();syncView();
 });
 window.addEventListener('beforeinstallprompt',e=>{e.preventDefault();installPrompt=e;$('install').hidden=false;});
